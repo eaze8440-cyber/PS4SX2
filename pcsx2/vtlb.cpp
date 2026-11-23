@@ -1611,12 +1611,16 @@ void mmap_MarkCountedRamPage(u32 paddr)
 // from code residing in this page will use manual protection.
 extern std::atomic<u32> g_orbis_rec_faults; // vk-285-27 (GSRenderer.cpp prints it)
 std::atomic<u32> g_orbis_rec_faults{0};
+// First faulted pages (guest paddr), printed by the PS4 heartbeat; signal-safe stores only.
+std::atomic<u32> g_orbis_rec_fault_pages[8]{};
 static __fi void mmap_ClearCpuBlock(uint offset)
 {
-	g_orbis_rec_faults.fetch_add(1, std::memory_order_relaxed);
+	const u32 fault_index = g_orbis_rec_faults.fetch_add(1, std::memory_order_relaxed);
 	pxAssert(eeMem);
 
 	int rampage = offset >> __pageshift;
+	if (fault_index < 8)
+		g_orbis_rec_fault_pages[fault_index].store(m_PageProtectInfo[rampage].ReverseRamMap, std::memory_order_relaxed);
 
 	// Assertion: This function should never be run on a block that's already under
 	// manual protection.  Indicates a logic error in the recompiler or protection code.

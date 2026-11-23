@@ -1910,7 +1910,7 @@ static void iBranchTest(u32 newpc)
 		if (newpc == 0xffffffff)
 			xJS(DispatcherReg);
 #if defined(PCSX2_PS4_VM_BOOT) && !defined(PCSX2_PS4_VM_EE_BLOCK_PROFILE) && !defined(TRACE_BLOCKS)
-		else if (s_ps4_bytecopy_native && newpc == s_branchTo && g_ps4_skip_smc_checks)
+		else if (s_ps4_bytecopy_native && newpc == s_branchTo) // only set for unchecked blocks
 			// (AI-assisted) Keep a declined copy in the native loop until its next
 			// event/exit. Re-enter the helper on the next dispatcher entry. Exact
 			// SMC mode must instead keep the normal link through the block prologue.
@@ -3251,7 +3251,12 @@ StartRecomp:
 #if defined(PCSX2_PS4_VM_BOOT)
 	// (AI-assisted) Match an exact forward copy; keep the original instructions
 	// as a fallback for short runs, unusual mappings and noncanonical limits.
-	if (g_ps4_bytecopy_fusion && g_ps4_skip_smc_checks && s_branchTo == startpc && s_nEndBlock == startpc + 24)
+	// A block may stay in the native copy loop only when nothing checks its code
+	// on entry: SMC skip, or a write-protected page under vm-page-smc.
+	const bool ps4_block_unchecked = g_ps4_skip_smc_checks ||
+		(g_ps4_page_smc && mmap_GetRamPageInfo(HWADDR(startpc)) != ProtMode_Manual &&
+			(startpc >> 12) != 0x81 && (startpc >> 12) != 0x80001);
+	if (g_ps4_bytecopy_fusion && ps4_block_unchecked && s_branchTo == startpc && s_nEndBlock == startpc + 24)
 	{
 		const u32 load = memRead32(startpc);
 		const u32 decrement = memRead32(startpc + 4);

@@ -64,6 +64,7 @@ static int s_log = -1;
 
 #if defined(PCSX2_PS4_VM_BOOT_JIT)
 extern std::atomic<u32> g_orbis_rec_compiles, g_orbis_rec_discards, g_orbis_rec_page_resets, g_orbis_rec_full_resets, g_orbis_rec_faults;
+extern std::atomic<u32> g_orbis_rec_fault_pages[8];
 extern bool g_ps4_vtlb_register_cache;
 extern bool g_ps4_vtlb_bulk_register_cache;
 extern bool g_ps4_skip_smc_checks;
@@ -358,6 +359,10 @@ void VMHostPoll()
 			g_orbis_rec_compiles.load(std::memory_order_relaxed), g_orbis_rec_discards.load(std::memory_order_relaxed),
 			g_orbis_rec_page_resets.load(std::memory_order_relaxed), g_orbis_rec_full_resets.load(std::memory_order_relaxed),
 			g_orbis_rec_faults.load(std::memory_order_relaxed));
+		ProbeLog("EE JIT fault pages: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+			g_orbis_rec_fault_pages[0].load(), g_orbis_rec_fault_pages[1].load(), g_orbis_rec_fault_pages[2].load(),
+			g_orbis_rec_fault_pages[3].load(), g_orbis_rec_fault_pages[4].load(), g_orbis_rec_fault_pages[5].load(),
+			g_orbis_rec_fault_pages[6].load(), g_orbis_rec_fault_pages[7].load());
 		ProbeLog("VTLB cached access sites compiled: quad_reads=%llu writes=%llu (not runtime calls)\n",
 			static_cast<unsigned long long>(g_ps4_vtlb_cached_quad_reads),
 			static_cast<unsigned long long>(g_ps4_vtlb_cached_writes));
@@ -775,7 +780,7 @@ static void* RunVM(void*)
 	ProbeLog("EE JIT page write-protection SMC: %s\n",
 		g_ps4_page_smc ? "enabled by /data/PS4SX2/vm-page-smc (unwritten code pages skip checks)" : "disabled (all pages manual)");
 	// (AI-assisted) Exact SMC mode must inspect code on every loop iteration.
-	g_ps4_bytecopy_fusion = g_ps4_skip_smc_checks && access("/data/PS4SX2/vm-no-bytecopy-fusion", F_OK) != 0;
+	g_ps4_bytecopy_fusion = (g_ps4_skip_smc_checks || g_ps4_page_smc) && access("/data/PS4SX2/vm-no-bytecopy-fusion", F_OK) != 0;
 	g_ps4_bytecopy_blocks = g_ps4_bytecopy_runs = g_ps4_bytecopy_bytes = 0;
 	g_ps4_bytecopy_short = g_ps4_bytecopy_deadline = g_ps4_bytecopy_mapping = g_ps4_bytecopy_state = g_ps4_bytecopy_scratch = 0;
 	g_ps4_bytecopy_last_source = g_ps4_bytecopy_last_destination = 0;
