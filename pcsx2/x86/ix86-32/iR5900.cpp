@@ -2586,7 +2586,11 @@ static void memory_protect_recompiled_code(u32 startpc, u32 size)
 
 		case ProtMode_Manual:
 #if defined(PCSX2_PS4_VM_BOOT)
-			if (!g_ps4_skip_smc_checks)
+			// 16 KB host pages put kernel code next to thread contexts/stacks
+			// (0x10C0, 0x81000), so those pages fault into manual mode on every
+			// context switch. Kernel code below the game ELF is not rewritten after
+			// boot; the first write to a page still clears its stale blocks.
+			if (!g_ps4_skip_smc_checks && !(g_ps4_page_smc && inpage_ptr < 0x100000))
 			{
 				xMOV(arg1regd, inpage_ptr);
 				xMOV(arg2regd, inpage_sz / 4);
