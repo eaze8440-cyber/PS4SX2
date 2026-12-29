@@ -26,6 +26,7 @@
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cfloat>
 #include <cstring>
@@ -136,7 +137,7 @@ namespace PS4GameMenu
 		ImTextureData* s_intro_texture = nullptr;
 		// One atomic snapshot shared by CPU and GS; field widths are defined
 		// in InGameMenuState.h so publication and rendering stay consistent.
-		std::atomic<unsigned> s_in_game_state{0};
+		std::atomic<std::uint64_t> s_in_game_state{0};
 		std::string s_status;
 		std::vector<CoverTexture> s_cover_textures;
 		std::vector<UiImage> s_ui_images;
@@ -290,34 +291,48 @@ namespace PS4GameMenu
 		std::vector<Item> Scan()
 		{
 			std::vector<Item> items;
-			if (DIR* dir = opendir(Directory))
+			std::vector<std::string> seen_names;
+			static constexpr const char* ScanDirectories[] = {"/data/PS4SX2/games", Directory};
+			for (const char* scan_dir : ScanDirectories)
 			{
-				while (dirent* entry = readdir(dir))
+				size_t found_here = 0;
+				if (DIR* dir = opendir(scan_dir))
 				{
-					const std::string name(entry->d_name);
-					const size_t dot = name.find_last_of('.');
-					if (name.empty() || name[0] == '.' || dot == std::string::npos)
-						continue;
-					std::string extension = name.substr(dot);
-					std::transform(extension.begin(), extension.end(), extension.begin(),
-						[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-					if (extension != ".iso" && extension != ".bin" && extension != ".chd")
-						continue;
-					const std::string path = std::string(Directory) + "/" + name;
-					struct stat info{};
-					if (stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode) && info.st_size > 0)
+					while (dirent* entry = readdir(dir))
 					{
-						Item item{name.substr(0, dot), path, LoadCover(name), false, {}};
-						ReadImageInfo(item);
-						if (!item.cover && !item.serial.empty())
-							item.cover = LoadCover(item.serial + ".iso");
-						items.push_back(std::move(item));
+						const std::string name(entry->d_name);
+						const size_t dot = name.find_last_of('.');
+						if (name.empty() || name[0] == '.' || dot == std::string::npos)
+							continue;
+						std::string extension = name.substr(dot);
+						std::transform(extension.begin(), extension.end(), extension.begin(),
+							[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+						if (extension != ".iso" && extension != ".bin" && extension != ".chd")
+							continue;
+						std::string lower_name = name;
+						std::transform(lower_name.begin(), lower_name.end(), lower_name.begin(),
+							[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+						if (ContainsPath(seen_names, lower_name))
+							continue;
+						const std::string path = std::string(scan_dir) + "/" + name;
+						struct stat info{};
+						if (stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode) && info.st_size > 0)
+						{
+							Item item{name.substr(0, dot), path, LoadCover(name), false, {}};
+							ReadImageInfo(item);
+							if (!item.cover && !item.serial.empty())
+								item.cover = LoadCover(item.serial + ".iso");
+							seen_names.push_back(std::move(lower_name));
+							items.push_back(std::move(item));
+							++found_here;
+						}
 					}
+					closedir(dir);
 				}
-				closedir(dir);
+				ProbeLog("Game menu: found %zu .iso/.bin/.chd files in %s\n", found_here, scan_dir);
 			}
 			std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.name < b.name; });
-			ProbeLog("Game menu: found %zu .iso/.bin/.chd files in %s\n", items.size(), Directory);
+			ProbeLog("Game menu: total unique games found = %zu\n", items.size());
 			return items;
 		}
 
@@ -393,11 +408,11 @@ namespace PS4GameMenu
 			}
 			if (items.empty())
 			{
-				const char* message = view == LibraryView::Disc      ? "No disc detected" :
-				                      view == LibraryView::Recent    ? "No recent games" :
-				                      view == LibraryView::Favorites ? "No favorite games" :
-				                      view == LibraryView::Settings  ? "Settings are coming soon" :
-				                                                       "No games found";
+				const char* message = view == LibraryView::Disc      ? "Aucun disque détecté" :
+				                      view == LibraryView::Recent    ? "Aucun jeu récent" :
+				                      view == LibraryView::Favorites ? "Aucun jeu favori" :
+				                      view == LibraryView::Settings  ? "Utilisez L3+R3 en jeu pour tous les réglages (sauvegarde auto !)" :
+				                                                       "Aucun jeu trouvé";
 				items.push_back({message, {}, {}, false});
 			}
 			return items;
@@ -442,7 +457,7 @@ namespace PS4GameMenu
 				s_loading_carousel = true;
 				s_loading_progress = std::min(progress, 100u);
 				s_loading_carousel_phase = carousel_phase;
-				s_loading_status = "Loading...";
+				s_loading_status = "Chargement...";
 				GSPresentCurrentFrame();
 			});
 			MTGS::WaitGS(false);
@@ -713,10 +728,10 @@ namespace PS4GameMenu
 			if (disc_probe.active) return;
 			boot_disc_when_ready = boot;
 			const bool started = disc_probe.Start();
-			items = {{started ? "Checking physical DVD..." : "Disc detection failed", {}, {}, false}};
+			items = {{started ? "Lecture du DVD physique..." : "Échec de détection du disque", {}, {}, false}};
 			selected = 0;
 			Publish(items, view);
-			status = started ? "Reading the drive. You can continue browsing." : disc_probe.error;
+			status = started ? "Lecture du lecteur. Vous pouvez continuer à naviguer." : disc_probe.error;
 			disc_status = status;
 		};
 		const auto set_view = [&](LibraryView next) {
@@ -729,7 +744,7 @@ namespace PS4GameMenu
 			if (view == LibraryView::Disc)
 			{
 				if (!disc_probe.active) probe_disc(false);
-				else status = "Checking physical DVD...";
+				else status = "Lecture du DVD physique...";
 			}
 		};
 		// Library refreshes now begin a serialized cover queue. The UI remains
@@ -759,7 +774,7 @@ namespace PS4GameMenu
 				}
 				status = disc_status;
 				if (!disc_cover.Succeeded())
-					status += " Cover unavailable. Triangle to retry.";
+					status += " Jaquette indisponible. Triangle pour réessayer.";
 			}
 			if (disc_probe.Collect() && view == LibraryView::Disc)
 			{
@@ -775,7 +790,7 @@ namespace PS4GameMenu
 					if (!cover && !boot_disc_when_ready && !disc_cover.Active())
 						disc_cover.Start(disc.serial);
 					items = {{title, PS4Disc::DevicePath, std::move(cover), false}};
-					status = disc.serial + (disc.dual_type ? " | Dual-layer DVD | Press X to start." : " | DVD | Press X to start.");
+					status = disc.serial + (disc.dual_type ? " | DVD double couche | Appuyez sur X pour lancer." : " | DVD | Appuyez sur X pour lancer.");
 					if (boot_disc_when_ready)
 					{
 						path = PS4Disc::DevicePath;
@@ -788,13 +803,13 @@ namespace PS4GameMenu
 				}
 				else
 				{
-					items = {{"Physical DVD unavailable", {}, {}, false}};
+					items = {{"DVD physique indisponible", {}, {}, false}};
 					status = disc_probe.error;
 				}
 				boot_disc_when_ready = false;
 				disc_status = status;
 				if (disc_cover.Active())
-					status += " Downloading cover...";
+					status += " Téléchargement de la jaquette...";
 				selected = 0;
 				Publish(items, view);
 			}
@@ -937,8 +952,8 @@ namespace PS4GameMenu
 					else
 						favorites.push_back(selected_path);
 					status = SavePathList(FavoritesFile, favorites) ?
-					             (removing ? "Removed from favorites." : "Added to favorites.") :
-					             "Could not save favorites.";
+					             (removing ? "Retiré des favoris." : "Ajouté aux favoris.") :
+					             "Impossible d'enregistrer les favoris.";
 					items = BuildView(library, view, favorites, recent);
 					const auto same_item = std::find_if(items.begin(), items.end(), [&](const Item& item) { return item.path == selected_path; });
 					selected = same_item == items.end() ? std::min(selected, items.size() - 1) : static_cast<size_t>(same_item - items.begin());
@@ -963,11 +978,11 @@ namespace PS4GameMenu
 				path = items[selected].path;
 				struct stat info{};
 				if (path.empty())
-					status = view == LibraryView::Disc     ? "Physical disc support is being prepared." :
-					         view == LibraryView::Settings ? "Settings options will be added here." :
-					                                         "No game is available in this view.";
+					status = view == LibraryView::Disc     ? "Le support disque est en cours de préparation." :
+					         view == LibraryView::Settings ? "Les réglages sont accessibles en jeu avec L3+R3 (enregistrés par jeu)." :
+					                                         "Aucun jeu disponible dans cette vue.";
 				else if (stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_size <= 0)
-					status = "File unavailable. Press Triangle to refresh the library.";
+					status = "Fichier introuvable. Appuyez sur Triangle pour actualiser.";
 				else
 				{
 					// (AI-assisted) Keep an unreadable/unsupported image in the launcher
@@ -976,7 +991,7 @@ namespace PS4GameMenu
 					Error image_error;
 					if (!image.Open(path, &image_error))
 					{
-						status = "Cannot open game: " + image_error.GetDescription();
+						status = "Impossible d'ouvrir le jeu : " + image_error.GetDescription();
 						ProbeLog("Game menu: launch rejected %s: %s\n", path.c_str(), image_error.GetDescription().c_str());
 						Present(selected, status, connected, false, false, false);
 						Threading::Sleep(16);
@@ -989,7 +1004,7 @@ namespace PS4GameMenu
 						recent.resize(24);
 					if (!SavePathList(RecentFile, recent))
 						ProbeLog("Game menu: could not save recent list\n");
-					Present(selected, "Starting...", connected, false, false, false);
+					Present(selected, "Lancement...", connected, false, false, false);
 					// Consume the confirmation before handing the controller to the game.
 					while (scePadReadState(pad, &data) == 0 && data.connected && (data.buttons & ORBIS_PAD_BUTTON_CROSS))
 						Threading::Sleep(16);
@@ -999,7 +1014,7 @@ namespace PS4GameMenu
 					break;
 				}
 			}
-			Present(selected, connected ? (view == LibraryView::Disc && status.empty() ? disc_status : status) : "Connect a controller to choose a game.", connected,
+			Present(selected, connected ? (view == LibraryView::Disc && status.empty() ? disc_status : status) : "Connectez une manette pour choisir un jeu.", connected,
 				sidebar_focused, false, false);
 			Threading::Sleep(16);
 		}
@@ -1007,13 +1022,13 @@ namespace PS4GameMenu
 		disc_cover.Cancel();
 		while (disc_cover.Active() && !disc_cover.Collect())
 		{
-			Present(selected, "Finishing cover request...", true, sidebar_focused, false, false);
+			Present(selected, "Fin du téléchargement des jaquettes...", true, sidebar_focused, false, false);
 			Threading::Sleep(16);
 		}
 		// The driver timeout is requested per command; hardware behavior needs proper testing.
 		while (disc_probe.active && !disc_probe.Collect())
 		{
-			Present(selected, "Finishing disc detection...", true, sidebar_focused, false, false);
+			Present(selected, "Fin de détection du disque...", true, sidebar_focused, false, false);
 			Threading::Sleep(16);
 		}
 		if (start && path == PS4Disc::DevicePath)
@@ -1032,7 +1047,7 @@ namespace PS4GameMenu
 			s_loading_visible = start;
 			s_loading_carousel = false;
 			s_loading_progress = start ? 10u : 0u;
-			s_loading_status = start ? "Preparing emulator..." : "";
+			s_loading_status = start ? "Préparation de l'émulateur..." : "";
 			ClearCoverTextures();
 			if (start)
 				GSPresentCurrentFrame();
@@ -1130,6 +1145,13 @@ namespace PS4GameMenu
 			const unsigned upscale = menu_state.upscale;
 			const unsigned aspect = menu_state.aspect;
 			const bool show_performance_overlay = menu_state.show_overlay;
+			const unsigned aniso = menu_state.aniso;
+			const unsigned ee_profile = menu_state.ee_profile;
+			const bool turbo = menu_state.turbo;
+			const unsigned save_slot = menu_state.save_slot;
+			const bool slot_occupied = (menu_state.slot_mask & (1u << std::min(save_slot, 4u))) != 0;
+			const unsigned feedback = menu_state.feedback;
+			const unsigned image_preset = menu_state.image_preset;
 			ImDrawList* draw = ImGui::GetBackgroundDrawList();
 			ImFont* font = ImGui::GetFont();
 			const ImVec2 size = ImGui::GetIO().DisplaySize;
@@ -1139,97 +1161,208 @@ namespace PS4GameMenu
 				if (ImTextureData* texture = GetCoverTexture(FindUiAsset(name)))
 					draw->AddImage(texture->GetTexRef(), point(x, y), point(x + w, y + h));
 			};
-			const ImU32 white = IM_COL32(239, 246, 253, 255);
-			const ImU32 muted = IM_COL32(145, 171, 193, 255);
-			const ImU32 accent = IM_COL32(45, 153, 255, 255);
-			const ImU32 panel = IM_COL32(7, 24, 40, 218);
-			draw->AddRectFilled(ImVec2(0, 0), size, IM_COL32(0, 5, 14, 158));
-			draw->AddRectFilled(point(64, 38), point(1856, 1042), panel, 24.0f * scale);
-			draw->AddRect(point(64, 38), point(1856, 1042), IM_COL32(36, 127, 204, 235), 24.0f * scale,
-				2.0f * scale, 0);
-			draw->AddRectFilled(point(64, 38), point(1856, 170), IM_COL32(4, 19, 34, 205), 24.0f * scale);
-			draw->AddLine(point(64, 170), point(1856, 170), IM_COL32(38, 103, 157, 150), 1.0f * scale);
-			image("status_controle", 126, 82, 40, 34);
-			draw->AddText(font, 34.0f * scale, point(196, 82), white, "Emulator menu");
-			draw->AddText(font, 18.0f * scale, point(138, 205), muted, "GAME PAUSED");
+			const ImU32 white = IM_COL32(242, 247, 255, 255);
+			const ImU32 muted = IM_COL32(158, 168, 200, 255);
+			const ImU32 accent = IM_COL32(48, 205, 255, 255);
+			const ImU32 gold = IM_COL32(255, 206, 92, 255);
+			const ImU32 violet_border = IM_COL32(128, 86, 235, 230);
+			const ImU32 panel = IM_COL32(9, 10, 22, 234);
+			draw->AddRectFilled(ImVec2(0, 0), size, IM_COL32(3, 2, 10, 182));
+			draw->AddRectFilled(point(64, 24), point(1856, 1056), panel, 24.0f * scale);
+			draw->AddRect(point(64, 24), point(1856, 1056), violet_border, 24.0f * scale,
+				2.5f * scale, 0);
+			draw->AddRect(point(68, 28), point(1852, 1052), IM_COL32(48, 205, 255, 95), 22.0f * scale,
+				1.0f * scale, 0);
+			draw->AddRectFilled(point(64, 24), point(1856, 128), IM_COL32(14, 10, 34, 230), 24.0f * scale);
+			draw->AddLine(point(64, 128), point(1856, 128), gold, 1.5f * scale);
+			image("status_controle", 122, 58, 42, 36);
+			draw->AddText(font, 32.0f * scale, point(186, 50), white, "PS4SX2 ULTIMATE FR  -  Menu en jeu");
+			draw->AddText(font, 15.0f * scale, point(186, 90), gold, "JEU EN PAUSE  |  L3+R2 : Mode Turbo rapide  |  Tous les réglages sont sauvegardés par jeu");
+
+			char save_label[128];
+			std::snprintf(save_label, sizeof(save_label), "Sauvegarde instantanée :  < Slot %u [%s] >",
+				save_slot + 1u, slot_occupied ? "Occupé" : "Vide");
+			char load_label[128];
+			std::snprintf(load_label, sizeof(load_label), "Charger sauvegarde :  < Slot %u [%s] >",
+				save_slot + 1u, slot_occupied ? "Occupé" : "Vide");
 			char resolution[96];
-			std::snprintf(resolution, sizeof(resolution), "Internal resolution:  < %ux >%s", upscale,
-				upscale == 1 ? "  (native)" : "");
-			static constexpr const char* aspect_names[] = {"Stretch", "Auto", "4:3", "16:9", "10:7"};
+			std::snprintf(resolution, sizeof(resolution), "Résolution interne :  < %ux >%s", upscale,
+				upscale == 1 ? "  (natif)" : "");
+			static constexpr const char* aspect_names[] = {"Étiré", "Auto", "4:3", "16:9", "10:7"};
 			char aspect_label[96];
-			std::snprintf(aspect_label, sizeof(aspect_label), "Aspect ratio:  < %s >", aspect_names[std::min(aspect, 4u)]);
+			std::snprintf(aspect_label, sizeof(aspect_label), "Format d'écran :  < %s >", aspect_names[std::min(aspect, 4u)]);
+			static constexpr const char* aniso_names[] = {"Désactivé", "4x", "8x", "16x"};
+			char aniso_label[96];
+			std::snprintf(aniso_label, sizeof(aniso_label), "Filtrage anisotrope :  < %s >", aniso_names[std::min(aniso, 3u)]);
+			static constexpr const char* image_names[] = {"Standard", "Netteté HD (AMD CAS)", "Cinéma Vif (CAS + Couleurs)", "Anti-Crénelage (FXAA)", "Remaster Ultime (FXAA+CAS+Vif)"};
+			char image_label[128];
+			std::snprintf(image_label, sizeof(image_label), "Amélioration image :  < %s >", image_names[std::min(image_preset, 4u)]);
+			static constexpr const char* ee_names[] = {"Rapide (Conseillé)", "Boost Anti-Lag", "Ultra Anti-Lag (Max)", "Compatibilité Max (100%)"};
+			char ee_label[96];
+			std::snprintf(ee_label, sizeof(ee_label), "Anti-Lag / Compat. :  < %s >", ee_names[std::min(ee_profile, 3u)]);
+			char turbo_label[96];
+			std::snprintf(turbo_label, sizeof(turbo_label), "Mode Turbo :  < %s >", turbo ? "Activé" : "Désactivé");
 			char performance_label[96];
-			std::snprintf(performance_label, sizeof(performance_label), "Performance overlay:  < %s >",
-				show_performance_overlay ? "On" : "Off");
-			const char* labels[] = {"Resume game", resolution, aspect_label, performance_label, "Return to main menu", "Exit application"};
+			std::snprintf(performance_label, sizeof(performance_label), "Bandeau FPS / Stats :  < %s >",
+				show_performance_overlay ? "Affiché" : "Masqué");
+
+			const char* labels[] = {
+				"Reprendre le jeu",
+				save_label,
+				load_label,
+				resolution,
+				aspect_label,
+				aniso_label,
+				image_label,
+				ee_label,
+				turbo_label,
+				performance_label,
+				"Retour au menu principal",
+				"Quitter PS4SX2"};
 			const char* descriptions[] = {
-				"Continue emulation from the current frame",
-				"Increase internal rendering quality for this session",
-				"Choose the display shape used by the GS renderer",
-				"Show or hide FPS, speed and timing indicators",
-				"Close the VM and reopen the PS4SX2 game library",
-				"Close the VM and exit PS4SX2"};
+				"Continuer la partie en cours",
+				"Appuyez sur X pour sauvegarder l'instant présent (expérimental)",
+				"Appuyez sur X pour recharger ce slot immédiatement",
+				"Qualité HD sauvegardée automatiquement pour ce jeu",
+				"Format d'affichage sauvegardé automatiquement pour ce jeu",
+				"Rend les sols et textures lointaines beaucoup plus nets",
+				"Filtres netteté, couleurs et anti-crénelage en direct (sauvegardé)",
+				"Boost FPS ou mode Compatibilité Max (MTVU OFF) si un jeu bugge",
+				"Accélère le jeu (raccourci rapide en jeu : maintenir L3 + R2)",
+				"Affiche ou masque les compteurs de performance en haut",
+				"Ferme le jeu et revient à la bibliothèque PS4SX2",
+				"Ferme l'émulateur et retourne au menu PS4"};
+			const char* right_tags[] = {
+				"",
+				"X: SAUVER",
+				"X: CHARGER",
+				"< REGLER >",
+				"< CHOISIR >",
+				"< REGLER >",
+				"< REGLER >",
+				"< REGLER >",
+				"< BASCULER >",
+				"< BASCULER >",
+				"",
+				""};
 			const auto draw_option_icon = [&](unsigned row, float cx, float cy, bool selected) {
-				const ImU32 icon_bg = selected ? IM_COL32(34, 127, 214, 255) : IM_COL32(16, 55, 86, 255);
-				const ImU32 icon_line = selected ? IM_COL32(231, 247, 255, 255) : IM_COL32(155, 204, 235, 255);
-				draw->AddCircleFilled(point(cx, cy), 29.0f * scale, icon_bg, 32);
-				draw->AddCircle(point(cx, cy), 29.0f * scale, selected ? accent : IM_COL32(49, 111, 155, 255), 32, 1.5f * scale);
+				const ImU32 icon_bg = selected ? IM_COL32(72, 46, 152, 255) : IM_COL32(20, 22, 48, 255);
+				const ImU32 icon_line = selected ? gold : IM_COL32(150, 200, 240, 255);
+				draw->AddCircleFilled(point(cx, cy), 20.0f * scale, icon_bg, 32);
+				draw->AddCircle(point(cx, cy), 20.0f * scale, selected ? accent : IM_COL32(78, 68, 138, 255), 32, 1.5f * scale);
 				if (row == 0)
 				{
-					draw->AddTriangleFilled(point(cx - 7, cy - 11), point(cx - 7, cy + 11), point(cx + 13, cy), icon_line);
+					draw->AddTriangleFilled(point(cx - 5, cy - 7), point(cx - 5, cy + 7), point(cx + 9, cy), icon_line);
 				}
 				else if (row == 1)
 				{
-					draw->AddRect(point(cx - 13, cy - 13), point(cx + 13, cy + 13), icon_line, 3 * scale, 2 * scale, 0);
-					draw->AddLine(point(cx - 7, cy + 6), point(cx + 7, cy + 6), icon_line, 2 * scale);
+					draw->AddRect(point(cx - 8, cy - 8), point(cx + 8, cy + 8), icon_line, 2 * scale, 2 * scale, 0);
+					draw->AddRectFilled(point(cx - 4, cy - 8), point(cx + 4, cy - 2), icon_line, 1 * scale);
 				}
 				else if (row == 2)
 				{
-					draw->AddRect(point(cx - 15, cy - 10), point(cx + 15, cy + 10), icon_line, 3 * scale, 2 * scale, 0);
-					draw->AddLine(point(cx - 8, cy - 15), point(cx + 8, cy - 15), icon_line, 2 * scale);
+					draw->AddLine(point(cx, cy - 8), point(cx, cy + 5), icon_line, 2.5f * scale);
+					draw->AddLine(point(cx - 5, cy), point(cx, cy + 5), icon_line, 2.5f * scale);
+					draw->AddLine(point(cx + 5, cy), point(cx, cy + 5), icon_line, 2.5f * scale);
+					draw->AddLine(point(cx - 7, cy + 8), point(cx + 7, cy + 8), icon_line, 2 * scale);
 				}
 				else if (row == 3)
 				{
-					draw->AddRect(point(cx - 15, cy - 9), point(cx + 15, cy + 9), icon_line, 3 * scale, 2 * scale, 0);
-					draw->AddLine(point(cx - 9, cy), point(cx + 9, cy), icon_line, 2 * scale);
-					draw->AddCircle(point(cx, cy), 4 * scale, icon_line, 16, 2 * scale);
+					draw->AddRect(point(cx - 9, cy - 9), point(cx + 9, cy + 9), icon_line, 2 * scale, 2 * scale, 0);
+					draw->AddLine(point(cx - 4, cy + 4), point(cx + 4, cy + 4), icon_line, 2 * scale);
 				}
 				else if (row == 4)
 				{
-					draw->AddLine(point(cx - 12, cy), point(cx + 10, cy), icon_line, 3 * scale);
-					draw->AddLine(point(cx - 12, cy), point(cx - 2, cy - 9), icon_line, 3 * scale);
-					draw->AddLine(point(cx - 12, cy), point(cx - 2, cy + 9), icon_line, 3 * scale);
+					draw->AddRect(point(cx - 11, cy - 7), point(cx + 11, cy + 7), icon_line, 2 * scale, 2 * scale, 0);
+					draw->AddLine(point(cx - 5, cy - 11), point(cx + 5, cy - 11), icon_line, 2 * scale);
+				}
+				else if (row == 5)
+				{
+					draw->AddLine(point(cx - 9, cy + 6), point(cx - 3, cy - 6), icon_line, 2 * scale);
+					draw->AddLine(point(cx + 9, cy + 6), point(cx + 3, cy - 6), icon_line, 2 * scale);
+					draw->AddLine(point(cx - 7, cy + 2), point(cx + 7, cy + 2), icon_line, 1.5f * scale);
+				}
+				else if (row == 6)
+				{
+					draw->AddCircleFilled(point(cx - 4, cy - 2), 5 * scale, icon_line, 16);
+					draw->AddCircle(point(cx + 4, cy + 3), 5 * scale, accent, 16, 1.8f * scale);
+				}
+				else if (row == 7)
+				{
+					draw->AddCircle(point(cx, cy), 8 * scale, icon_line, 20, 2 * scale);
+					draw->AddLine(point(cx, cy), point(cx + 5, cy - 4), icon_line, 2 * scale);
+				}
+				else if (row == 8)
+				{
+					draw->AddTriangleFilled(point(cx - 9, cy - 6), point(cx - 9, cy + 6), point(cx + 1, cy), icon_line);
+					draw->AddTriangleFilled(point(cx, cy - 6), point(cx, cy + 6), point(cx + 10, cy), icon_line);
+				}
+				else if (row == 9)
+				{
+					draw->AddRect(point(cx - 11, cy - 6), point(cx + 11, cy + 6), icon_line, 2 * scale, 2 * scale, 0);
+					draw->AddLine(point(cx - 6, cy), point(cx + 6, cy), icon_line, 2 * scale);
+					draw->AddCircle(point(cx, cy), 3 * scale, icon_line, 16, 2 * scale);
+				}
+				else if (row == 10)
+				{
+					draw->AddLine(point(cx - 8, cy), point(cx + 7, cy), icon_line, 2.5f * scale);
+					draw->AddLine(point(cx - 8, cy), point(cx - 1, cy - 6), icon_line, 2.5f * scale);
+					draw->AddLine(point(cx - 8, cy), point(cx - 1, cy + 6), icon_line, 2.5f * scale);
 				}
 				else
 				{
-					draw->AddLine(point(cx - 10, cy - 12), point(cx + 10, cy + 12), icon_line, 3 * scale);
-					draw->AddLine(point(cx + 10, cy - 12), point(cx - 10, cy + 12), icon_line, 3 * scale);
+					draw->AddLine(point(cx - 7, cy - 7), point(cx + 7, cy + 7), icon_line, 2.5f * scale);
+					draw->AddLine(point(cx + 7, cy - 7), point(cx - 7, cy + 7), icon_line, 2.5f * scale);
 				}
 			};
-			for (unsigned row = 0; row < 6; row++)
+			for (unsigned row = 0; row < 12; row++)
 			{
-				const float y = 206.0f + row * 84.0f;
+				const float y = 148.0f + row * 59.0f;
 				const bool selected = selected_row == row;
-				draw->AddRectFilled(point(112, y), point(1808, y + 82),
-					selected ? IM_COL32(20, 77, 125, 255) : IM_COL32(11, 33, 52, 255), 10.0f * scale);
+				draw->AddRectFilled(point(112, y), point(1808, y + 54),
+					selected ? IM_COL32(28, 30, 74, 255) : IM_COL32(14, 15, 34, 255), 8.0f * scale);
 				if (selected)
-					draw->AddRect(point(112, y), point(1808, y + 82), accent, 10.0f * scale, 2.0f * scale, 0);
-				draw_option_icon(row, 168, y + 41, selected);
-				draw->AddText(font, 26.0f * scale, point(226, y + 19), white, labels[row]);
-				draw->AddText(font, 16.0f * scale, point(226, y + 53), muted, descriptions[row]);
-				if (row == 1 || row == 2 || row == 3)
-					draw->AddText(font, 20.0f * scale, point(1580, y + 29), selected ? white : muted,
-						row == 1 ? "ADJUST" : (row == 2 ? "SELECT" : "TOGGLE"));
+				{
+					draw->AddRect(point(112, y), point(1808, y + 54), accent, 8.0f * scale, 2.0f * scale, 0);
+					draw->AddRect(point(110, y - 2), point(1810, y + 56), IM_COL32(255, 206, 92, 130), 9.0f * scale, 1.0f * scale, 0);
+				}
+				draw_option_icon(row, 156, y + 27, selected);
+				draw->AddText(font, 21.0f * scale, point(200, y + 7), white, labels[row]);
+				draw->AddText(font, 13.5f * scale, point(200, y + 32), muted, descriptions[row]);
+				if (right_tags[row][0] != '\0')
+				{
+					const ImU32 tag_color = (row == 1 || row == 2) && selected ? IM_COL32(115, 224, 154, 255) : (selected ? gold : muted);
+					draw->AddText(font, 16.0f * scale, point(1612, y + 18), tag_color, right_tags[row]);
+				}
 			}
-			char hint[128];
-			std::snprintf(hint, sizeof(hint), "Left/Right: change value   |   Resolution range: 1x-%ux", max_upscale);
-		draw->AddText(font, 17.0f * scale, point(138, 756), muted, hint);
-		draw->AddText(font, 17.0f * scale, point(138, 786), muted, "3x and above is experimental and intended for PS4 Pro only.");
-		draw->AddText(font, 17.0f * scale, point(138, 816), muted, "Up/Down: select   Left/Right: change   X: confirm   Circle: resume");
-			image("controle_x", 1480, 904, 30, 30);
-			draw->AddText(font, 20.0f * scale, point(1524, 909), white, "Confirm");
-			image("controle_bola", 1690, 904, 30, 30);
-			draw->AddText(font, 20.0f * scale, point(1734, 909), muted, "Resume");
+			if (feedback != 0)
+			{
+				const char* fb_text =
+					feedback == static_cast<unsigned>(MenuFeedback::SettingsSaved) ? "Réglages enregistrés automatiquement pour ce jeu !" :
+					feedback == static_cast<unsigned>(MenuFeedback::StateSaved)    ? "Sauvegarde instantanée enregistrée dans ce slot !" :
+					feedback == static_cast<unsigned>(MenuFeedback::StateLoaded)   ? "Sauvegarde chargée !" :
+					feedback == static_cast<unsigned>(MenuFeedback::StateEmpty)    ? "Ce slot est vide : sauvegardez d'abord avec la ligne au-dessus." :
+					                                                                 "Impossible d'effectuer la sauvegarde/chargement sur ce slot.";
+				const ImU32 fb_bg =
+					feedback <= static_cast<unsigned>(MenuFeedback::StateLoaded) ? IM_COL32(16, 86, 52, 235) :
+					feedback == static_cast<unsigned>(MenuFeedback::StateEmpty)  ? IM_COL32(112, 70, 14, 235) :
+					                                                               IM_COL32(118, 28, 34, 235);
+				const ImU32 fb_border =
+					feedback <= static_cast<unsigned>(MenuFeedback::StateLoaded) ? IM_COL32(66, 214, 130, 255) :
+					feedback == static_cast<unsigned>(MenuFeedback::StateEmpty)  ? IM_COL32(245, 180, 62, 255) :
+					                                                               IM_COL32(245, 84, 96, 255);
+				draw->AddRectFilled(point(112, 866), point(1808, 902), fb_bg, 8.0f * scale);
+				draw->AddRect(point(112, 866), point(1808, 902), fb_border, 8.0f * scale, 1.5f * scale, 0);
+				draw->AddText(font, 17.0f * scale, point(136, 875), white, fb_text);
+			}
+			char hint[160];
+			std::snprintf(hint, sizeof(hint), "Gauche/Droite : changer la valeur ou le slot (1-5)   |   Plage de résolution : 1x-%ux (3x+ conseillé PS4 Pro)", max_upscale);
+			draw->AddText(font, 15.0f * scale, point(126, 914), muted, hint);
+			draw->AddText(font, 15.0f * scale, point(126, 942), muted, "Haut/Bas : naviguer   Gauche/Droite : modifier   X : confirmer   Cercle : reprendre   L3+R2 en jeu : Turbo");
+			image("controle_x", 1460, 976, 28, 28);
+			draw->AddText(font, 19.0f * scale, point(1500, 980), white, "Confirmer");
+			image("controle_bola", 1680, 976, 28, 28);
+			draw->AddText(font, 19.0f * scale, point(1720, 980), muted, "Reprendre");
 			return true;
 		}
 		if (!s_visible || s_items.empty())
@@ -1271,29 +1404,30 @@ namespace PS4GameMenu
 			}
 			return value;
 		};
-		const ImU32 white = IM_COL32(239, 246, 253, 255);
-		const ImU32 muted = IM_COL32(145, 171, 193, 255);
-		const ImU32 faint = IM_COL32(82, 117, 145, 255);
-		const ImU32 accent = IM_COL32(45, 153, 255, 255);
-		const ImU32 card_bg = IM_COL32(12, 33, 52, 255);
-		const ImU32 art_a[] = {IM_COL32(29, 76, 116, 255), IM_COL32(92, 49, 58, 255),
-			IM_COL32(104, 58, 35, 255), IM_COL32(38, 91, 87, 255), IM_COL32(72, 58, 120, 255)};
-		const ImU32 art_b[] = {IM_COL32(8, 25, 46, 255), IM_COL32(23, 37, 63, 255),
-			IM_COL32(33, 24, 47, 255), IM_COL32(14, 42, 46, 255), IM_COL32(25, 25, 67, 255)};
-		draw->AddRectFilled(ImVec2(0, 0), size, IM_COL32(3, 13, 25, 255));
-		// Layered navy background and restrained diagonal lighting give the menu
-		// depth without adding a texture or a frame-time allocation.
-		draw->AddRectFilledMultiColor(point(0, 0), point(1920, 1080), IM_COL32(9, 31, 55, 255),
-			IM_COL32(2, 14, 29, 255), IM_COL32(4, 18, 34, 255), IM_COL32(1, 10, 21, 255));
+		const ImU32 white = IM_COL32(242, 247, 255, 255);
+		const ImU32 muted = IM_COL32(158, 168, 200, 255);
+		const ImU32 faint = IM_COL32(90, 94, 138, 255);
+		const ImU32 accent = IM_COL32(48, 205, 255, 255);
+		const ImU32 gold = IM_COL32(255, 206, 92, 255);
+		const ImU32 card_bg = IM_COL32(14, 15, 34, 255);
+		const ImU32 art_a[] = {IM_COL32(48, 34, 112, 255), IM_COL32(96, 36, 78, 255),
+			IM_COL32(22, 74, 118, 255), IM_COL32(44, 88, 92, 255), IM_COL32(82, 48, 128, 255)};
+		const ImU32 art_b[] = {IM_COL32(10, 8, 28, 255), IM_COL32(26, 12, 42, 255),
+			IM_COL32(8, 24, 44, 255), IM_COL32(12, 30, 36, 255), IM_COL32(22, 14, 48, 255)};
+		draw->AddRectFilled(ImVec2(0, 0), size, IM_COL32(5, 4, 14, 255));
+		// Obsidienne / Cyan Néon / Violet Indigo / Or theme for PS4SX2 ULTIMATE FR.
+		draw->AddRectFilledMultiColor(point(0, 0), point(1920, 1080), IM_COL32(14, 10, 34, 255),
+			IM_COL32(6, 16, 36, 255), IM_COL32(10, 8, 26, 255), IM_COL32(4, 3, 12, 255));
 		for (int i = -4; i < 9; ++i)
-			draw->AddLine(point(266 + i * 108, 0), point(940 + i * 108, 1080), IM_COL32(22, 71, 119, 38), 1.0f * scale);
-		draw->AddCircle(point(1680, 130), 390.0f * scale, IM_COL32(22, 92, 151, 28), 72, 2.0f * scale);
-		draw->AddCircle(point(1680, 130), 310.0f * scale, IM_COL32(17, 79, 142, 24), 72, 2.0f * scale);
-		fill(0, 0, 286, 1080, IM_COL32(3, 15, 28, 244), 0);
-		fill(286, 0, 1634, 92, IM_COL32(4, 19, 34, 220), 0);
-		draw->AddLine(point(286, 92), point(1920, 92), IM_COL32(38, 103, 157, 110), 1.0f * scale);
+			draw->AddLine(point(266 + i * 108, 0), point(940 + i * 108, 1080),
+				(i & 1) ? IM_COL32(118, 72, 232, 30) : IM_COL32(42, 190, 255, 24), 1.0f * scale);
+		draw->AddCircle(point(1680, 130), 390.0f * scale, IM_COL32(120, 74, 232, 34), 72, 2.0f * scale);
+		draw->AddCircle(point(1680, 130), 310.0f * scale, IM_COL32(48, 205, 255, 28), 72, 2.0f * scale);
+		fill(0, 0, 286, 1080, IM_COL32(8, 7, 20, 246), 0);
+		fill(286, 0, 1634, 92, IM_COL32(12, 9, 28, 228), 0);
+		draw->AddLine(point(286, 92), point(1920, 92), IM_COL32(255, 206, 92, 145), 1.5f * scale);
 		image("menu_logo", 32, 0, 220, 73);
-		centered_text(142, 82, 11, muted, "PLAYSTATION 2 EMULATOR");
+		centered_text(142, 82, 11, gold, "PS4SX2 ULTIMATE FR  -  EDITION PERSO");
 		const size_t selected = std::min(s_selected, s_items.size() - 1);
 		const Item& current = s_items[selected];
 		text(348, 59, 28, white, fit(current.name, 28, 1430).c_str());
@@ -1303,13 +1437,13 @@ namespace PS4GameMenu
 			draw->AddRect(point(1480, 22), point(1888, 72), IM_COL32(42, 163, 255, 225), 10 * scale,
 				1.0f * scale, 0);
 			char update_text[96];
-			std::snprintf(update_text, sizeof(update_text), "Update available: %s", PS4Release::LatestVersion());
+			std::snprintf(update_text, sizeof(update_text), "Mise à jour dispo : %s", PS4Release::LatestVersion());
 			text(1502, 54, 17, white, update_text);
 		}
 		// The sidebar changes the data source while retaining the same grid.
 		static constexpr const char* sidebar_icons[] = {
 			"menu_biblioteca", "menu_disc", "menu_recentes", "menu_favoritos", "menu_configuracoes"};
-		static constexpr const char* sidebar_labels[] = {"Library", "Disc", "Recent", "Favorites", "Settings"};
+		static constexpr const char* sidebar_labels[] = {"Bibliothèque", "Disque", "Récents", "Favoris", "Paramètres"};
 		const unsigned active_view = static_cast<unsigned>(s_library_view);
 		for (unsigned i = 0; i < 5; ++i)
 		{
@@ -1317,8 +1451,8 @@ namespace PS4GameMenu
 			const bool active = i == active_view;
 			if (active)
 			{
-				fill(24, y, 228, 58, s_sidebar_focused ? IM_COL32(19, 91, 158, 255) : IM_COL32(13, 62, 109, 225), 10);
-				draw->AddRect(point(24, y), point(252, y + 58), s_sidebar_focused ? IM_COL32(47, 164, 255, 255) : IM_COL32(35, 116, 181, 210),
+				fill(24, y, 228, 58, s_sidebar_focused ? IM_COL32(58, 34, 128, 255) : IM_COL32(32, 22, 72, 232), 10);
+				draw->AddRect(point(24, y), point(252, y + 58), s_sidebar_focused ? gold : accent,
 					10 * scale, s_sidebar_focused ? 2.0f * scale : 1.0f * scale, 0);
 			}
 			image(sidebar_icons[i], 43, y + 12, 34, 34);
@@ -1348,8 +1482,8 @@ namespace PS4GameMenu
 			}
 			else
 				image("menu_disc", 810, 280, 180, 180);
-			text(1030, 340, 30, white, "Physical PS2 DVD");
-			text(1030, 390, 20, muted, detected ? "Disc detected. Press X to start." : "Insert a DVD, then press Triangle to refresh.");
+			text(1030, 340, 30, white, "DVD PS2 physique");
+			text(1030, 390, 20, muted, detected ? "Disque détecté. Appuyez sur X pour lancer." : "Insérez un DVD puis appuyez sur Triangle pour actualiser.");
 		}
 		for (size_t slot = 0; !disc_view && slot < VisibleItems && first + slot < s_items.size(); ++slot)
 		{
@@ -1363,7 +1497,7 @@ namespace PS4GameMenu
 			if (focused)
 			{
 				draw->AddRect(point(x - 3, y - 3), point(x + card_w + 3, y + card_h + 3), accent, 10 * scale, 3.0f * scale, 0);
-				draw->AddRect(point(x - 7, y - 7), point(x + card_w + 7, y + card_h + 7), IM_COL32(28, 128, 228, 105), 13 * scale, 2.0f * scale, 0);
+				draw->AddRect(point(x - 7, y - 7), point(x + card_w + 7, y + card_h + 7), IM_COL32(255, 206, 92, 195), 13 * scale, 2.0f * scale, 0);
 			}
 			// Cover slot: use the user's image from /data/PS4SX2/covers when it
 			// exists. The artwork fills the complete card and the selected title
@@ -1411,20 +1545,20 @@ namespace PS4GameMenu
 		if (!s_status.empty())
 			text(346, 936, 17, accent, fit(s_status, 17, 1496).c_str());
 		image("controle_x", 346, 1001, 30, 30);
-		text(384, 1023, 16, white, "Start");
+		text(384, 1023, 16, white, "Lancer");
 		if (!disc_view)
 		{
 			image("controle_quadrado", 500, 1001, 30, 30);
 			text(538, 1023, 16, current.path.empty() ? muted : white,
-				current.favorite ? "Remove favorite" : "Add favorite");
+				current.favorite ? "Retirer favori" : "Ajouter favori");
 		}
 		// Disc has no favorite action: use the next Library slots without an empty gap.
 		const float refresh_x = disc_view ? 500.0f : 760.0f;
 		const float exit_x = disc_view ? 760.0f : 1035.0f;
 		image("controle_triangulo", refresh_x, 1001, 30, 30);
-		text(refresh_x + 38, 1023, 16, white, disc_view ? "Refresh disc" : "Refresh library");
+		text(refresh_x + 38, 1023, 16, white, disc_view ? "Actualiser disque" : "Actualiser");
 		image("controle_bola", exit_x, 1001, 30, 30);
-		text(exit_x + 38, 1023, 16, muted, "Exit");
+		text(exit_x + 38, 1023, 16, muted, "Quitter");
 		if (s_exit_dialog_visible)
 		{
 			draw->AddRectFilled(ImVec2(0, 0), size, IM_COL32(0, 0, 0, 165));
@@ -1433,8 +1567,8 @@ namespace PS4GameMenu
 			draw->AddRect(point(438, 322), point(1482, 758), IM_COL32(35, 105, 161, 225), 12 * scale,
 				1.5f * scale, 0);
 			image("menu_logo", 790, 338, 340, 113);
-			centered_text(960, 480, 32, white, "Close PS4SX2?");
-			centered_text(960, 520, 18, muted, "Are you sure you want to exit the application?");
+			centered_text(960, 480, 32, white, "Fermer PS4SX2 ?");
+			centered_text(960, 520, 18, muted, "Voulez-vous vraiment quitter l'émulateur ?");
 			const auto dialog_button = [&](float x, const char* label, bool active) {
 				fill(x, 580, 260, 72, active ? IM_COL32(18, 88, 153, 255) : IM_COL32(11, 34, 54, 255), 10);
 				draw->AddRect(point(x, 580), point(x + 260, 652),
@@ -1442,24 +1576,31 @@ namespace PS4GameMenu
 					active ? 2.0f * scale : 1.0f * scale, 0);
 				centered_text(x + 130, 626, 20, active ? white : muted, label);
 			};
-			dialog_button(670, "Exit PS4SX2", s_exit_confirm);
-			dialog_button(990, "Cancel", !s_exit_confirm);
+			dialog_button(670, "Quitter PS4SX2", s_exit_confirm);
+			dialog_button(990, "Annuler", !s_exit_confirm);
 			image("controle_x", 780, 694, 28, 28);
-			text(816, 715, 16, white, "Confirm");
+			text(816, 715, 16, white, "Confirmer");
 			image("controle_bola", 995, 694, 28, 28);
-			text(1031, 715, 16, muted, "Back");
+			text(1031, 715, 16, muted, "Retour");
 		}
 		return true;
 	}
 
-	void SetInGameMenu(bool visible, unsigned selected, unsigned upscale, unsigned max_upscale, unsigned aspect,
-		bool show_performance_overlay)
+	void SetInGameMenu(const InGameMenuState& value)
 	{
-		const unsigned state = PackInGameMenuState({visible, selected, upscale, max_upscale, aspect,
-			show_performance_overlay});
+		const std::uint64_t state = PackInGameMenuState(value);
 		s_in_game_state.store(state, std::memory_order_release);
 		// Paused emulation produces no VSync. Queue the redraw on the GS thread
 		// so every value change is visible immediately in the panel.
+		MTGS::RunOnGSThread([]() {
+			GSPresentCurrentFrame();
+		});
+		MTGS::WaitGS(false);
+	}
+
+	void HideInGameMenu()
+	{
+		s_in_game_state.store(0, std::memory_order_release);
 		MTGS::RunOnGSThread([]() {
 			GSPresentCurrentFrame();
 		});
