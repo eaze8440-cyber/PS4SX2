@@ -312,7 +312,7 @@ namespace PS4GameMenu
 						std::string lower_name = name;
 						std::transform(lower_name.begin(), lower_name.end(), lower_name.begin(),
 							[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-						if (ContainsPath(seen_names, lower_name))
+						if (std::find(seen_names.begin(), seen_names.end(), lower_name) != seen_names.end())
 							continue;
 						const std::string path = std::string(scan_dir) + "/" + name;
 						struct stat info{};
