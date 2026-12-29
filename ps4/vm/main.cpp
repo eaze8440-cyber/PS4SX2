@@ -14,6 +14,7 @@
 #include "common/Error.h"
 #include "common/FileSystem.h"
 #include "Memory.h"
+#include "INISettingsInterface.h"
 #include "common/MemorySettingsInterface.h"
 #include "common/Timer.h"
 #include "ps2/BiosTools.h"
@@ -63,10 +64,12 @@
 static int s_log = -1;
 
 #if defined(PCSX2_PS4_VM_BOOT_JIT)
-extern std::atomic<u32> g_orbis_rec_compiles, g_orbis_rec_discards, g_orbis_rec_page_resets, g_orbis_rec_full_resets;
+extern std::atomic<u32> g_orbis_rec_compiles, g_orbis_rec_discards, g_orbis_rec_page_resets, g_orbis_rec_full_resets, g_orbis_rec_faults;
+extern std::atomic<u32> g_orbis_rec_fault_pages[8];
 extern bool g_ps4_vtlb_register_cache;
 extern bool g_ps4_vtlb_bulk_register_cache;
 extern bool g_ps4_skip_smc_checks;
+extern bool g_ps4_page_smc;
 extern bool g_ps4_bytecopy_fusion;
 extern std::atomic<int> g_orbis_waitloop_ext;
 extern u64 g_ps4_vtlb_cached_quad_reads, g_ps4_vtlb_cached_writes;
@@ -139,10 +142,23 @@ static u32 s_blocked_pad_buttons = 0;
 static bool s_menu_chord_latched = false;
 static bool s_game_menu_open = false;
 static unsigned s_game_menu_selection = 0;
+static MemorySettingsInterface* s_base_settings = nullptr;
 static unsigned s_game_upscale = 1;
 static unsigned s_max_game_upscale = 1;
-static unsigned s_game_aspect = 1;
+static unsigned s_game_aspect = 0;
 static bool s_game_show_performance_overlay = true;
+static unsigned s_game_aniso = 2;       // 0=Off, 1=4x, 2=8x, 3=16x
+static unsigned s_game_ee_profile = 0;  // 0=Rapide, 1=Boost, 2=Ultra, 3=Compatibilité Max
+static unsigned s_game_image_preset = 0; // 0=Standard, 1=CAS, 2=Cinéma Vif, 3=FXAA, 4=Remaster Ultime
+static GSHardwareDownloadMode s_game_hw_download = GSHardwareDownloadMode::Unsynchronized;
+static GSCASMode s_game_cas_mode = GSCASMode::Disabled;
+static bool s_game_shadeboost = false;
+static bool s_game_fxaa = false;
+static bool s_turbo_menu = false;
+static bool s_turbo_hold_active = false;
+static unsigned s_save_slot = 0;        // 0..4 -> Slot 1..5
+static unsigned s_save_slot_mask = 0;
+static unsigned s_menu_feedback = 0;
 static u32 s_game_menu_direction = 0;
 static double s_game_menu_next_repeat = 0.0;
 static std::atomic<bool> s_return_to_main_menu{false};
@@ -214,6 +230,139 @@ static void VMHostUpdateController(const OrbisPadData& data)
 	}
 }
 
+static unsigned AnisoToIndex(unsigned value)
+{
+	if (value >= 16) return 3u;
+	if (value >= 8)  return 2u;
+	if (value >= 4)  return 1u;
+	return 0u;
+}
+
+static unsigned IndexToAniso(unsigned idx)
+{
+	static constexpr unsigned values[] = {0u, 4u, 8u, 16u};
+	return values[std::min(idx, 3u)];
+}
+
+struct ImagePreset
+{
+	GSCASMode cas_mode;
+	u8 cas_sharpness;
+	bool shadeboost;
+	u8 brightness;
+	u8 contrast;
+	u8 saturation;
+	bool fxaa;
+};
+
+static constexpr ImagePreset kImagePresets[5] = {
+	{GSCASMode::Disabled,    50, false, 50, 50, 50, false}, // 0: Standard
+	{GSCASMode::SharpenOnly, 50, false, 50, 50, 50, false}, // 1: Netteté HD (AMD CAS)
+	{GSCASMode::SharpenOnly, 55, true,  52, 58, 64, false}, // 2: Cinéma Vif (CAS + Couleurs)
+	{GSCASMode::Disabled,    50, false, 50, 50, 50, true},  // 3: Anti-Crénelage (FXAA)
+	{GSCASMode::SharpenOnly, 45, true,  52, 58, 62, true},  // 4: Remaster Ultime (FXAA+CAS+Vif)
+};
+
+static unsigned DetectImagePreset()
+{
+	const bool cas = (s_game_cas_mode != GSCASMode::Disabled);
+	if (s_game_fxaa && cas && s_game_shadeboost) return 4u;
+	if (s_game_fxaa)                             return 3u;
+	if (cas && s_game_shadeboost)                return 2u;
+	if (cas)                                     return 1u;
+	return 0u;
+}
+
+struct PerfProfile
+{
+	int ee_rate;
+	int ee_skip;
+	GSHardwareDownloadMode hw_download;
+	AccBlendLevel blending;
+	bool mtvu;
+};
+
+static constexpr PerfProfile kPerfProfiles[4] = {
+	{-1, 0, GSHardwareDownloadMode::Unsynchronized, AccBlendLevel::Minimum, true},  // 0: Rapide (Conseillé)
+	{-2, 0, GSHardwareDownloadMode::Unsynchronized, AccBlendLevel::Minimum, true},  // 1: Boost Anti-Lag
+	{-3, 1, GSHardwareDownloadMode::Disabled,       AccBlendLevel::Minimum, true},  // 2: Ultra Anti-Lag (Max)
+	{ 0, 0, GSHardwareDownloadMode::Enabled,        AccBlendLevel::Medium,  false}, // 3: Compatibilité Max (100%)
+};
+
+static unsigned DetectPerfProfile()
+{
+	const int rate = static_cast<int>(EmuConfig.Speedhacks.EECycleRate);
+	const int skip = static_cast<int>(EmuConfig.Speedhacks.EECycleSkip);
+	if (!EmuConfig.Speedhacks.vuThread || (rate >= 0 && s_game_hw_download == GSHardwareDownloadMode::Enabled))
+		return 3u;
+	if (rate <= -3 || skip >= 1)
+		return 2u;
+	if (rate == -2)
+		return 1u;
+	return 0u;
+}
+
+static void RefreshSaveSlots()
+{
+	const std::string serial = VMManager::GetDiscSerial();
+	const u32 crc = VMManager::GetDiscCRC();
+	unsigned mask = 0;
+	if (crc != 0)
+	{
+		for (unsigned i = 0; i < 5u; ++i)
+		{
+			if (VMManager::HasSaveStateInSlot(serial.c_str(), crc, static_cast<s32>(i + 1u)))
+				mask |= (1u << i);
+		}
+	}
+	s_save_slot_mask = mask;
+}
+
+static bool SaveCurrentGameSettings()
+{
+	const u32 disc_crc = VMManager::GetDiscCRC();
+	if (disc_crc == 0)
+		return false;
+	const std::string serial = VMManager::GetDiscSerial();
+	std::string path = VMManager::GetGameSettingsPath(serial, disc_crc);
+	const std::string legacy_path = VMManager::GetGameSettingsPath({}, disc_crc);
+	if (!FileSystem::FileExists(path.c_str()) && FileSystem::FileExists(legacy_path.c_str()))
+		path = legacy_path;
+
+	INISettingsInterface si(path);
+	if (FileSystem::FileExists(path.c_str()))
+		si.Load();
+
+	static constexpr const char* aspect_names[] = {"Stretch", "Auto 4:3/3:2", "4:3", "16:9", "10:7"};
+	const PerfProfile& prof = kPerfProfiles[std::min(s_game_ee_profile, 3u)];
+	const ImagePreset& img = kImagePresets[std::min(s_game_image_preset, 4u)];
+	si.SetBoolValue("EmuCore", "EnablePatches", true);
+	si.SetFloatValue("EmuCore/GS", "upscale_multiplier", static_cast<float>(std::clamp(s_game_upscale, 1u, 4u)));
+	si.SetStringValue("EmuCore/GS", "AspectRatio", aspect_names[std::min(s_game_aspect, 4u)]);
+	si.SetIntValue("EmuCore/GS", "MaxAnisotropy", static_cast<int>(IndexToAniso(s_game_aniso)));
+	si.SetIntValue("EmuCore/GS", "HWDownloadMode", static_cast<int>(prof.hw_download));
+	si.SetIntValue("EmuCore/GS", "accurate_blending_unit", static_cast<int>(prof.blending));
+	si.SetIntValue("EmuCore/GS", "CASMode", static_cast<int>(img.cas_mode));
+	si.SetIntValue("EmuCore/GS", "CASSharpness", static_cast<int>(img.cas_sharpness));
+	si.SetBoolValue("EmuCore/GS", "ShadeBoost", img.shadeboost);
+	si.SetIntValue("EmuCore/GS", "ShadeBoost_Brightness", static_cast<int>(img.brightness));
+	si.SetIntValue("EmuCore/GS", "ShadeBoost_Contrast", static_cast<int>(img.contrast));
+	si.SetIntValue("EmuCore/GS", "ShadeBoost_Saturation", static_cast<int>(img.saturation));
+	si.SetIntValue("EmuCore/GS", "ShadeBoost_Gamma", 50);
+	si.SetBoolValue("EmuCore/GS", "fxaa", img.fxaa);
+	si.SetIntValue("EmuCore/Speedhacks", "EECycleRate", prof.ee_rate);
+	si.SetIntValue("EmuCore/Speedhacks", "EECycleSkip", prof.ee_skip);
+	si.SetBoolValue("EmuCore/Speedhacks", "vuThread", prof.mtvu);
+
+	Error err;
+	const bool ok = si.Save(&err);
+	ProbeLog("Game settings save (%s): ok=%d upscale=%ux aspect=%u aniso=%u img=%u perf=%u ee_rate=%d ee_skip=%d hw_dl=%d mtvu=%d err=%s\n",
+		path.c_str(), ok ? 1 : 0, s_game_upscale, s_game_aspect,
+		IndexToAniso(s_game_aniso), s_game_image_preset, s_game_ee_profile, prof.ee_rate, prof.ee_skip,
+		static_cast<int>(prof.hw_download), prof.mtvu ? 1 : 0, ok ? "none" : err.GetDescription().c_str());
+	return ok;
+}
+
 // (AI-assisted) Called only with the VM paused. Device limits and GSConfig belong
 // to the GS thread; wait for that snapshot before showing the applied value.
 static void ReadGameResolution()
@@ -228,6 +377,11 @@ static void ReadGameResolution()
 			static_cast<unsigned>(configured + 0.5f) : 1u;
 		s_game_upscale = std::min(s_game_upscale, s_max_game_upscale);
 		s_game_aspect = std::clamp(static_cast<unsigned>(GSConfig.AspectRatio), 0u, 4u);
+		s_game_aniso = AnisoToIndex(static_cast<unsigned>(GSConfig.MaxAnisotropy));
+		s_game_hw_download = GSConfig.HWDownloadMode;
+		s_game_cas_mode = GSConfig.CASMode;
+		s_game_shadeboost = GSConfig.ShadeBoost;
+		s_game_fxaa = GSConfig.FXAA;
 	});
 	if (s_verbose_diag)
 	{
@@ -236,12 +390,29 @@ static void ReadGameResolution()
 	}
 	else
 		MTGS::WaitGS(false, false, false);
+	s_game_image_preset = DetectImagePreset();
+	s_game_ee_profile = DetectPerfProfile();
+	s_turbo_menu = (VMManager::GetLimiterMode() == LimiterModeType::Turbo);
+	RefreshSaveSlots();
 }
 
 static void PublishGameMenu()
 {
-	PS4GameMenu::SetInGameMenu(s_game_menu_open, s_game_menu_selection, s_game_upscale, s_max_game_upscale,
-		s_game_aspect, s_game_show_performance_overlay);
+	PS4GameMenu::InGameMenuState state{};
+	state.visible = s_game_menu_open;
+	state.selected = s_game_menu_selection;
+	state.upscale = s_game_upscale;
+	state.max_upscale = s_max_game_upscale;
+	state.aspect = s_game_aspect;
+	state.show_overlay = s_game_show_performance_overlay;
+	state.aniso = s_game_aniso;
+	state.ee_profile = s_game_ee_profile;
+	state.turbo = s_turbo_menu;
+	state.save_slot = s_save_slot;
+	state.slot_mask = s_save_slot_mask;
+	state.feedback = s_menu_feedback;
+	state.image_preset = s_game_image_preset;
+	PS4GameMenu::SetInGameMenu(state);
 }
 
 namespace ImGuiManager
@@ -268,6 +439,66 @@ static void ApplyGameAspect(unsigned aspect)
 	MTGS::ApplySettings();
 	MTGS::WaitGS(false, false, false);
 	ProbeLog("Aspect ratio applied: index=%u\n", aspect);
+}
+
+static void ApplyGameAniso(unsigned idx)
+{
+	EmuConfig.GS.MaxAnisotropy = static_cast<u8>(IndexToAniso(idx));
+	MTGS::ApplySettings();
+	MTGS::WaitGS(false, false, false);
+	ProbeLog("Anisotropic filtering applied: %ux\n", IndexToAniso(idx));
+}
+
+static void ApplyImagePreset(unsigned idx)
+{
+	const ImagePreset& img = kImagePresets[std::min(idx, 4u)];
+	EmuConfig.GS.CASMode = img.cas_mode;
+	EmuConfig.GS.CAS_Sharpness = img.cas_sharpness;
+	EmuConfig.GS.ShadeBoost = img.shadeboost;
+	EmuConfig.GS.ShadeBoost_Brightness = img.brightness;
+	EmuConfig.GS.ShadeBoost_Contrast = img.contrast;
+	EmuConfig.GS.ShadeBoost_Saturation = img.saturation;
+	EmuConfig.GS.ShadeBoost_Gamma = 50;
+	EmuConfig.GS.FXAA = img.fxaa;
+	MTGS::ApplySettings();
+	MTGS::WaitGS(false, false, false);
+	s_game_cas_mode = img.cas_mode;
+	s_game_shadeboost = img.shadeboost;
+	s_game_fxaa = img.fxaa;
+	ProbeLog("Image preset applied: idx=%u cas=%d sharp=%u shadeboost=%d fxaa=%d\n",
+		idx, static_cast<int>(img.cas_mode), static_cast<unsigned>(img.cas_sharpness),
+		img.shadeboost ? 1 : 0, img.fxaa ? 1 : 0);
+}
+
+static void ApplyPerfProfile(unsigned idx)
+{
+	const PerfProfile& prof = kPerfProfiles[std::min(idx, 3u)];
+	EmuConfig.Speedhacks.EECycleRate = static_cast<s8>(prof.ee_rate);
+	EmuConfig.Speedhacks.EECycleSkip = static_cast<u8>(prof.ee_skip);
+	EmuConfig.Speedhacks.vuThread = prof.mtvu;
+	EmuConfig.GS.HWDownloadMode = prof.hw_download;
+	EmuConfig.GS.AccurateBlendingUnit = prof.blending;
+	if (s_base_settings)
+	{
+		s_base_settings->SetIntValue("EmuCore/Speedhacks", "EECycleRate", prof.ee_rate);
+		s_base_settings->SetIntValue("EmuCore/Speedhacks", "EECycleSkip", prof.ee_skip);
+		s_base_settings->SetBoolValue("EmuCore/Speedhacks", "vuThread", prof.mtvu);
+		s_base_settings->SetIntValue("EmuCore/GS", "HWDownloadMode", static_cast<int>(prof.hw_download));
+		s_base_settings->SetIntValue("EmuCore/GS", "accurate_blending_unit", static_cast<int>(prof.blending));
+	}
+	SaveCurrentGameSettings();
+	VMManager::ReloadGameSettings();
+	MTGS::ApplySettings();
+	MTGS::WaitGS(false, false, false);
+	ReadGameResolution();
+	ProbeLog("Anti-Lag/Compat profile applied: idx=%u rate=%d skip=%d hw_dl=%d blend=%d mtvu=%d\n",
+		idx, prof.ee_rate, prof.ee_skip, static_cast<int>(prof.hw_download), static_cast<int>(prof.blending), prof.mtvu ? 1 : 0);
+}
+
+static void ApplyTurboMode()
+{
+	const bool active = s_turbo_menu || s_turbo_hold_active;
+	VMManager::SetLimiterMode(active ? LimiterModeType::Turbo : LimiterModeType::Nominal);
 }
 
 void VMHostPoll()
@@ -353,9 +584,14 @@ void VMHostPoll()
 		PS4EEEventProfile::s_sampling.gap_pending = false;
 		PS4EEEventProfile::LogGaps(interval);
 #if defined(PCSX2_PS4_VM_BOOT_JIT)
-		ProbeLog("EE JIT cumulative: compiles=%u discards=%u page_resets=%u full_resets=%u\n",
+		ProbeLog("EE JIT cumulative: compiles=%u discards=%u page_resets=%u full_resets=%u write_faults=%u\n",
 			g_orbis_rec_compiles.load(std::memory_order_relaxed), g_orbis_rec_discards.load(std::memory_order_relaxed),
-			g_orbis_rec_page_resets.load(std::memory_order_relaxed), g_orbis_rec_full_resets.load(std::memory_order_relaxed));
+			g_orbis_rec_page_resets.load(std::memory_order_relaxed), g_orbis_rec_full_resets.load(std::memory_order_relaxed),
+			g_orbis_rec_faults.load(std::memory_order_relaxed));
+		ProbeLog("EE JIT fault pages: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+			g_orbis_rec_fault_pages[0].load(), g_orbis_rec_fault_pages[1].load(), g_orbis_rec_fault_pages[2].load(),
+			g_orbis_rec_fault_pages[3].load(), g_orbis_rec_fault_pages[4].load(), g_orbis_rec_fault_pages[5].load(),
+			g_orbis_rec_fault_pages[6].load(), g_orbis_rec_fault_pages[7].load());
 		ProbeLog("VTLB cached access sites compiled: quad_reads=%llu writes=%llu (not runtime calls)\n",
 			static_cast<unsigned long long>(g_ps4_vtlb_cached_quad_reads),
 			static_cast<unsigned long long>(g_ps4_vtlb_cached_writes));
@@ -403,11 +639,25 @@ void VMHostPoll()
 	else if (chord_edge)
 		s_menu_chord_latched = true;
 
+	if (!s_game_menu_open && vm_state == VMState::Running && pad_read)
+	{
+		const bool want_hold_turbo = (raw & ORBIS_PAD_BUTTON_L3) != 0 &&
+			(raw & ORBIS_PAD_BUTTON_R3) == 0 && buttons.analogButtons.r2 > 200;
+		if (want_hold_turbo != s_turbo_hold_active)
+		{
+			s_turbo_hold_active = want_hold_turbo;
+			ApplyTurboMode();
+			ProbeLog("Turbo shortcut (L3+R2): %s\n", want_hold_turbo ? "ON" : "OFF");
+		}
+	}
+
 	// (AI-assisted) Keep raw edges separate from guest buttons. Release all guest
 	// controls on pause; consume held menu buttons until released on resume.
 	const bool menu_was_open = s_game_menu_open;
 	if (chord_edge && !s_game_menu_open && vm_state == VMState::Running)
 	{
+		s_turbo_hold_active = false;
+		s_menu_feedback = 0;
 		s_game_menu_open = true;
 		s_game_menu_selection = 0;
 		s_game_menu_direction = 0;
@@ -472,18 +722,19 @@ void VMHostPoll()
 
 	const bool cancel = (pressed & ORBIS_PAD_BUTTON_CIRCLE) != 0 || chord_edge;
 	const bool confirm = (pressed & ORBIS_PAD_BUTTON_CROSS) != 0;
-	if (cancel || (confirm && s_game_menu_selection != 1 && s_game_menu_selection != 2 && s_game_menu_selection != 3))
+	if (cancel || (confirm && (s_game_menu_selection == 0 || s_game_menu_selection == 10 || s_game_menu_selection == 11)))
 	{
 		s_game_menu_open = false;
+		s_menu_feedback = 0;
 		s_blocked_pad_buttons |= raw;
-		PS4GameMenu::SetInGameMenu(false, 0);
-		if (!cancel && s_game_menu_selection == 4)
+		PS4GameMenu::HideInGameMenu();
+		if (!cancel && s_game_menu_selection == 10)
 		{
 			s_return_to_main_menu.store(true, std::memory_order_release);
 			ProbeLog("VM stop request: return to main menu\n");
 			VMManager::SetState(VMState::Stopping);
 		}
-		else if (!cancel && s_game_menu_selection == 5)
+		else if (!cancel && s_game_menu_selection == 11)
 		{
 			ProbeLog("VM stop request: exit application\n");
 			VMManager::SetState(VMState::Stopping);
@@ -491,15 +742,71 @@ void VMHostPoll()
 		else
 		{
 			ProbeLog("Emulator menu: resume\n");
+			ApplyTurboMode();
 			VMManager::SetPaused(false);
 		}
 	}
 	else
 	{
-		if (confirm && s_game_menu_selection == 3)
+		if (confirm && s_game_menu_selection == 1)
+		{
+			const s32 slot = static_cast<s32>(s_save_slot + 1u);
+			bool failed = false;
+			VMManager::SaveStateToSlot(slot, false, [&failed, slot](const std::string& msg) {
+				failed = true;
+				ProbeLog("SaveState slot %d failed: %s\n", slot, msg.c_str());
+			});
+			RefreshSaveSlots();
+			s_menu_feedback = failed ?
+				static_cast<unsigned>(PS4GameMenu::MenuFeedback::StateError) :
+				static_cast<unsigned>(PS4GameMenu::MenuFeedback::StateSaved);
+			PublishGameMenu();
+			s_game_menu_direction = 0;
+			return;
+		}
+		if (confirm && s_game_menu_selection == 2)
+		{
+			const s32 slot = static_cast<s32>(s_save_slot + 1u);
+			const std::string serial = VMManager::GetDiscSerial();
+			const u32 crc = VMManager::GetDiscCRC();
+			if (crc == 0 || !VMManager::HasSaveStateInSlot(serial.c_str(), crc, slot))
+			{
+				s_menu_feedback = static_cast<unsigned>(PS4GameMenu::MenuFeedback::StateEmpty);
+				PublishGameMenu();
+				s_game_menu_direction = 0;
+				return;
+			}
+			Error load_err;
+			if (!VMManager::LoadStateFromSlot(slot, false, &load_err))
+			{
+				ProbeLog("LoadState slot %d failed: %s\n", slot, load_err.GetDescription().c_str());
+				s_menu_feedback = static_cast<unsigned>(PS4GameMenu::MenuFeedback::StateError);
+				PublishGameMenu();
+				s_game_menu_direction = 0;
+				return;
+			}
+			s_game_menu_open = false;
+			s_menu_feedback = 0;
+			s_blocked_pad_buttons |= raw;
+			PS4GameMenu::HideInGameMenu();
+			ApplyTurboMode();
+			VMManager::SetPaused(false);
+			return;
+		}
+		if (confirm && s_game_menu_selection == 8)
+		{
+			s_turbo_menu = !s_turbo_menu;
+			ApplyTurboMode();
+			s_menu_feedback = 0;
+			PublishGameMenu();
+			s_game_menu_direction = 0;
+			return;
+		}
+		if (confirm && s_game_menu_selection == 9)
 		{
 			s_game_show_performance_overlay = !s_game_show_performance_overlay;
 			ApplyPerformanceOverlay();
+			s_menu_feedback = 0;
 			PublishGameMenu();
 			s_game_menu_direction = 0;
 			return;
@@ -517,13 +824,24 @@ void VMHostPoll()
 		{
 			s_game_menu_next_repeat = elapsed + (navigation == s_game_menu_direction ? 0.12 : 0.35);
 			if (navigation == ORBIS_PAD_BUTTON_UP)
-				s_game_menu_selection = s_game_menu_selection == 0 ? 5 : s_game_menu_selection - 1;
+			{
+				s_game_menu_selection = s_game_menu_selection == 0 ? 11 : s_game_menu_selection - 1;
+				s_menu_feedback = 0;
+			}
 			else if (navigation == ORBIS_PAD_BUTTON_DOWN)
-				s_game_menu_selection = (s_game_menu_selection + 1) % 6;
-			else if (s_game_menu_selection == 1 || s_game_menu_selection == 2 || s_game_menu_selection == 3)
+			{
+				s_game_menu_selection = (s_game_menu_selection + 1) % 12;
+				s_menu_feedback = 0;
+			}
+			else if (s_game_menu_selection >= 1 && s_game_menu_selection <= 9)
 			{
 				const int delta = navigation == ORBIS_PAD_BUTTON_LEFT ? -1 : 1;
-				if (s_game_menu_selection == 1)
+				if (s_game_menu_selection == 1 || s_game_menu_selection == 2)
+				{
+					s_save_slot = static_cast<unsigned>((static_cast<int>(s_save_slot) + delta + 5) % 5);
+					s_menu_feedback = 0;
+				}
+				else if (s_game_menu_selection == 3)
 				{
 					const unsigned requested = static_cast<unsigned>(std::clamp(static_cast<int>(s_game_upscale) + delta,
 						1, static_cast<int>(s_max_game_upscale)));
@@ -533,20 +851,51 @@ void VMHostPoll()
 						MTGS::ApplySettings();
 						ReadGameResolution();
 						EmuConfig.GS.UpscaleMultiplier = static_cast<float>(s_game_upscale);
-						ProbeLog("Internal resolution: requested=%ux applied=%ux menu_limit=%ux (session only)\n",
+						SaveCurrentGameSettings();
+						s_menu_feedback = static_cast<unsigned>(PS4GameMenu::MenuFeedback::SettingsSaved);
+						ProbeLog("Internal resolution: requested=%ux applied=%ux menu_limit=%ux (saved)\n",
 							requested, s_game_upscale, s_max_game_upscale);
 					}
 				}
-				else if (s_game_menu_selection == 2)
+				else if (s_game_menu_selection == 4)
 				{
 					s_game_aspect = static_cast<unsigned>((static_cast<int>(s_game_aspect) + delta + 5) % 5);
 					ApplyGameAspect(s_game_aspect);
-					ProbeLog("Aspect ratio: index=%u (session only)\n", s_game_aspect);
+					SaveCurrentGameSettings();
+					s_menu_feedback = static_cast<unsigned>(PS4GameMenu::MenuFeedback::SettingsSaved);
+					ProbeLog("Aspect ratio: index=%u (saved)\n", s_game_aspect);
 				}
-				else if (delta != 0)
+				else if (s_game_menu_selection == 5)
+				{
+					s_game_aniso = static_cast<unsigned>((static_cast<int>(s_game_aniso) + delta + 4) % 4);
+					ApplyGameAniso(s_game_aniso);
+					SaveCurrentGameSettings();
+					s_menu_feedback = static_cast<unsigned>(PS4GameMenu::MenuFeedback::SettingsSaved);
+				}
+				else if (s_game_menu_selection == 6)
+				{
+					s_game_image_preset = static_cast<unsigned>((static_cast<int>(s_game_image_preset) + delta + 5) % 5);
+					ApplyImagePreset(s_game_image_preset);
+					SaveCurrentGameSettings();
+					s_menu_feedback = static_cast<unsigned>(PS4GameMenu::MenuFeedback::SettingsSaved);
+				}
+				else if (s_game_menu_selection == 7)
+				{
+					s_game_ee_profile = static_cast<unsigned>((static_cast<int>(s_game_ee_profile) + delta + 4) % 4);
+					ApplyPerfProfile(s_game_ee_profile);
+					s_menu_feedback = static_cast<unsigned>(PS4GameMenu::MenuFeedback::SettingsSaved);
+				}
+				else if (s_game_menu_selection == 8 && delta != 0)
+				{
+					s_turbo_menu = !s_turbo_menu;
+					ApplyTurboMode();
+					s_menu_feedback = 0;
+				}
+				else if (s_game_menu_selection == 9 && delta != 0)
 				{
 					s_game_show_performance_overlay = !s_game_show_performance_overlay;
 					ApplyPerformanceOverlay();
+					s_menu_feedback = 0;
 				}
 			}
 			PublishGameMenu();
@@ -602,9 +951,11 @@ static void* RunVM(void*)
 	static MemorySettingsInterface settings_storage;
 	static MemorySettingsInterface secrets_storage;
 	auto* settings = &settings_storage;
+	s_base_settings = settings;
 	Host::Internal::SetBaseSettingsLayer(settings);
 	Host::Internal::SetSecretsSettingsLayer(&secrets_storage);
 	VMManager::SetDefaultSettings(*settings, true, true, false, false, false);
+	s_game_show_performance_overlay = (access("/data/PS4SX2/vm-hide-stats", F_OK) != 0);
 	// (AI-assisted) Fase 1: EE is 30-38ms bottleneck on Jaguar (Speed 48-55% in GTA/GoW FMV, GPU 1-2ms).
 	// Default to mild underclock (-1 = 75% cycles) for headroom; exact cycle accuracy costs ~25%
 	// EE time on this CPU. Original 100% stays via marker for sensitive titles. Needs proper testing.
@@ -642,6 +993,14 @@ static void* RunVM(void*)
 	// (AI-assisted) Let the backend choose the compiled renderer; on this PS4 build that is Vulkan.
 	settings->SetIntValue("EmuCore/GS", "Renderer", static_cast<int>(GSRendererType::VK));
 	settings->SetFloatValue("EmuCore/GS", "upscale_multiplier", 1.0f);
+	settings->SetStringValue("EmuCore/GS", "AspectRatio", "Stretch");
+	settings->SetIntValue("EmuCore/GS", "MaxAnisotropy", 8);
+	settings->SetIntValue("EmuCore/GS", "HWDownloadMode", static_cast<int>(GSHardwareDownloadMode::Unsynchronized));
+	settings->SetIntValue("EmuCore/GS", "accurate_blending_unit", static_cast<int>(AccBlendLevel::Minimum));
+	settings->SetBoolValue("EmuCore/GS", "mipmap", true);
+	settings->SetBoolValue("EmuCore/GS", "hw_mipmap", true);
+	settings->SetBoolValue("EmuCore", "EnablePatches", true);
+	settings->SetBoolValue("EmuCore", "EnableWideScreenPatches", true);
 	const bool disable_shader_cache = access("/data/PS4SX2/vm-no-shader-cache", F_OK) == 0;
 	settings->SetBoolValue("EmuCore/GS", "DisableShaderCache", disable_shader_cache);
 	settings->SetBoolValue("EmuCore/GS", "HWSpinGPUForReadbacks", false);
@@ -769,8 +1128,11 @@ static void* RunVM(void*)
 	ProbeLog("EE JIT manual SMC validation: %s (%s)\n",
 		g_ps4_skip_smc_checks ? "relaxed (skip per-block checks, manual protection only)" : "enabled for all games (exact block checks)",
 		g_ps4_skip_smc_checks ? "enabled by /data/PS4SX2/vm-skip-smc" : "exact (reverted Fase 3-B)");
+	g_ps4_page_smc = access("/data/PS4SX2/vm-no-page-smc", F_OK) != 0;
+	ProbeLog("EE JIT page write-protection SMC: %s\n",
+		g_ps4_page_smc ? "enabled by default (disable with /data/PS4SX2/vm-no-page-smc)" : "disabled by /data/PS4SX2/vm-no-page-smc");
 	// (AI-assisted) Exact SMC mode must inspect code on every loop iteration.
-	g_ps4_bytecopy_fusion = g_ps4_skip_smc_checks && access("/data/PS4SX2/vm-no-bytecopy-fusion", F_OK) != 0;
+	g_ps4_bytecopy_fusion = (g_ps4_skip_smc_checks || g_ps4_page_smc) && access("/data/PS4SX2/vm-no-bytecopy-fusion", F_OK) != 0;
 	g_ps4_bytecopy_blocks = g_ps4_bytecopy_runs = g_ps4_bytecopy_bytes = 0;
 	g_ps4_bytecopy_short = g_ps4_bytecopy_deadline = g_ps4_bytecopy_mapping = g_ps4_bytecopy_state = g_ps4_bytecopy_scratch = 0;
 	g_ps4_bytecopy_last_source = g_ps4_bytecopy_last_destination = 0;
@@ -807,6 +1169,7 @@ static void* RunVM(void*)
 		settings->SetIntValue("EmuCore/Speedhacks", "EECycleSkip", 0);
 #if defined(PCSX2_PS4_VM_BOOT_JIT)
 		g_ps4_skip_smc_checks = false;
+		g_ps4_page_smc = false;
 		g_ps4_bytecopy_fusion = false;
 		g_ps4_vtlb_register_cache = false;
 		g_ps4_vtlb_bulk_register_cache = false;
@@ -900,8 +1263,10 @@ static void* RunVM(void*)
 		s_previous_pad_buttons = s_previous_host_buttons = 0;
 		s_blocked_pad_buttons = ~u32{0}; // Consume any launcher button still held.
 		s_menu_chord_latched = s_game_menu_open = false;
+		s_turbo_menu = s_turbo_hold_active = false;
+		s_menu_feedback = 0;
 		s_game_menu_selection = 0;
-		ProbeLog("Controller: OPTIONS=PS2 Start, touchpad=PS2 Select, L3+R3=emulator menu\n");
+		ProbeLog("Controller: OPTIONS=PS2 Start, touchpad=PS2 Select, L3+R3=menu FR, L3+R2=Turbo\n");
 		if (s_use_vulkan_selector)
 		{
 			PS4GameMenu::ShowLoading(100, "Ready");

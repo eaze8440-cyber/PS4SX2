@@ -92,7 +92,7 @@ try {
     @('ATTRIBUTE', 'Integer', '4', '0'), @('CATEGORY', 'Utf8', '4', 'gd'),
 
     @('CONTENT_ID', 'Utf8', '48', $contentId), @('DOWNLOAD_DATA_SIZE', 'Integer', '4', '0'),
-    @('SYSTEM_VER', 'Integer', '4', '0'), @('TITLE', 'Utf8', '128', 'PS4SX2 Emu'),
+    @('SYSTEM_VER', 'Integer', '4', '0'), @('TITLE', 'Utf8', '128', 'PS4SX2 Ultimate FR'),
     @('TITLE_ID', 'Utf8', '12', $titleId), @('VERSION', 'Utf8', '8', '01.00')
   )
   foreach ($entry in $entries) {
